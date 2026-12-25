@@ -1,1 +1,1 @@
-# Uses Python standard library only; no third-party packages required.
+fastapi>=0.115,<1
