@@ -1,6 +1,6 @@
 {
   "functions": {
-    "api/webhook.py": {
+    "app.py": {
       "maxDuration": 60
     }
   }
