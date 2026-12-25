@@ -5,6 +5,8 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
+from fastapi import FastAPI, Request
+
 TELEGRAM_API = "https://api.telegram.org"
 GEMINI_API = "https://generativelanguage.googleapis.com/v1beta"
 MAX_HISTORY_MESSAGES = 12
@@ -12,14 +14,14 @@ DAILY_LIMIT = int(os.getenv("DAILY_USER_LIMIT", "25"))
 SYSTEM_PROMPT = (
     "You are a helpful, universal AI assistant. Reply in the user's language. "
     "Be clear, friendly, accurate, and concise. If you are unsure, say so. "
-    "Do not claim to have performed actions you cannot perform."
+    "Do not claim to have performed actions you cannot perform. "
+    "Keep responses age-appropriate. Do not facilitate violence, self-harm, "
+    "dangerous substances, gambling, sexual content involving minors, or evasion "
+    "of safety rules. Encourage a trusted adult or qualified professional for "
+    "serious safety, health, or legal concerns."
 )
 
-
-def _json_response(status, payload):
-    from http.server import BaseHTTPRequestHandler
-    body = json.dumps(payload).encode("utf-8")
-    return status, body
+app = FastAPI(title="NEXUS AI Telegram Webhook")
 
 
 def _request(url, method="GET", headers=None, data=None, timeout=20):
@@ -40,7 +42,6 @@ def _telegram(method, payload):
 
 
 def _send(chat_id, text):
-    # Telegram message limit is 4096 characters; leave a little headroom.
     text = (text or "Не удалось сформировать ответ.")[:4000]
     _telegram("sendMessage", {"chat_id": chat_id, "text": text})
 
@@ -94,18 +95,22 @@ def _clear_user(user_id):
 def _ask_gemini(messages):
     api_key = os.environ["GEMINI_API_KEY"]
     model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-    contents = []
-    for item in messages:
-        contents.append({
+    contents = [
+        {
             "role": "user" if item["role"] == "user" else "model",
             "parts": [{"text": item["content"]}],
-        })
+        }
+        for item in messages
+    ]
     body = {
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
         "contents": contents,
         "generationConfig": {"temperature": 0.7, "maxOutputTokens": 1200},
     }
-    url = f"{GEMINI_API}/models/{urllib.parse.quote(model)}:generateContent?key={urllib.parse.quote(api_key)}"
+    url = (
+        f"{GEMINI_API}/models/{urllib.parse.quote(model)}:generateContent"
+        f"?key={urllib.parse.quote(api_key)}"
+    )
     result = _request(
         url,
         method="POST",
@@ -126,7 +131,6 @@ def _handle_update(update):
     if not message:
         return
     chat = message.get("chat") or {}
-    # Only private chats are supported in the first release.
     if chat.get("type") != "private":
         return
     chat_id = chat.get("id")
@@ -151,14 +155,13 @@ def _handle_update(update):
             "Я могу отвечать на вопросы, объяснять сложные темы, помогать с текстами, "
             "идеями, планированием и обучением.\n\n"
             "/start — начать\n/help — эта справка\n/clear — удалить сохранённый контекст\n\n"
-            f"Бесплатный режим ограничен: сейчас до {DAILY_LIMIT} запросов в сутки на пользователя."
+            f"Бесплатный режим ограничен: до {DAILY_LIMIT} запросов в сутки на пользователя."
         )
         return
     if text.startswith("/clear"):
         _clear_user(user_id)
         _send(chat_id, "История диалога очищена. Начнём с чистого листа!")
         return
-
     if text.startswith("/"):
         _send(chat_id, "Неизвестная команда. Напиши /help, чтобы увидеть список команд.")
         return
@@ -183,23 +186,24 @@ def _handle_update(update):
     _send(chat_id, answer)
 
 
-def handler(request):
-    if request.method != "POST":
-        return _json_response(405, {"ok": False, "error": "method_not_allowed"})
+@app.get("/")
+def health():
+    return {"ok": True, "service": "NEXUS AI Telegram Bot"}
 
+
+@app.post("/api/webhook")
+async def telegram_webhook(request: Request):
     expected = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
     supplied = request.headers.get("x-telegram-bot-api-secret-token", "")
     if not expected or supplied != expected:
-        return _json_response(403, {"ok": False, "error": "forbidden"})
+        return {"ok": False, "error": "forbidden"}
 
     try:
-        update = json.loads(request.body or b"{}")
+        update = await request.json()
         _handle_update(update)
-        return _json_response(200, {"ok": True})
     except urllib.error.HTTPError as exc:
-        # Do not log request URLs: they may contain provider API keys.
+        # Never log request URLs: they may contain provider API keys.
         print(f"Upstream HTTP error: {exc.code}")
-        return _json_response(200, {"ok": True})
     except Exception as exc:
         print(f"Webhook processing error: {type(exc).__name__}")
-        return _json_response(200, {"ok": True})
+    return {"ok": True}
